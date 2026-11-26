@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; color: #202d43; font: 14px system-ui, sans-serif; }
+  .player { border: 1px solid #dce3ed; border-radius: 12px; background: #fff; overflow: hidden; }
+  .views { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
+  .map { width: 100%; display: block; background: #eaf0f5; }
+  .details { display: flex; flex-direction: column; justify-content: center; gap: 10px; padding: 20px; }
+  .details h2 { font-size: 1rem; margin: 0; }
+  .details p { color: #52627a; margin: 0; }
+  .queue { width: 100%; display: block; }
+  .legend { display: flex; flex-wrap: wrap; gap: 7px 13px; font-size: .78rem; color: #4e5e75; }
+  .legend span { display: flex; align-items: center; gap: 5px; }
+  .legend [hidden] { display: none; }
+  .legend i { width: 9px; height: 9px; border-radius: 3px; display: inline-block; }
+  .controls { display: flex; align-items: center; gap: 12px; padding: 13px 16px; border-top: 1px solid #dce3ed; }
+  .controls button, .controls select {
+    font: inherit; border: 1px solid #c8d2e1; padding: 6px 10px; border-radius: 6px;
+    color: #202d43; background: #f5f7fb; cursor: pointer;
+  }
+  .controls button { min-width: 63px; color: #fff; background: #5d40bb; border-color: #5d40bb; }
+  .controls input { flex: 1; min-width: 40px; accent-color: #5d40bb; margin: 0; }
+  output { color: #44556c; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  :focus-visible { outline: 2px solid #6d4bd2; outline-offset: 3px; }
+  @media (max-width: 760px) {
+    .views { grid-template-columns: 1fr; }
+    .details { padding: 14px 16px; }
+    .queue { max-height: 155px; }
+  }
+  @media (max-width: 420px) {
+    .controls { padding: 10px; flex-wrap: wrap; gap: 8px; }
+    .controls input { order: 4; flex-basis: 100%; }
+  }
+</style>
+</head>
+<body>
+<section class="player" aria-label="SUMO intersection playback">
+  <div class="views">
+    <canvas class="map" id="map" width="720" height="440" aria-label="Vehicles and signal states at the intersection"></canvas>
+    <div class="details">
+      <h2 id="queue-title"></h2>
+      <p id="queue-status"></p>
+      <canvas class="queue" id="queue" width="350" height="172" aria-label="Queue chart with synchronized playhead"></canvas>
+      <div class="legend" aria-label="Vehicle and chart colors">
+        <span><i style="background:#3fb2a3"></i>Moving</span>
+        <span><i style="background:#f9ae48"></i>Stopped</span>
+        <span><i style="background:#5d40bb"></i>Recorded queue</span>
+        <span id="forecast-key" hidden><i style="background:#008676"></i>Forecast</span>
+      </div>
+    </div>
+  </div>
+  <div class="controls">
+    <button id="play" type="button">Play</button>
+    <input id="time" type="range" min="0" step="1" value="0" aria-label="Simulation time">
+    <output id="clock" for="time"></output>
+    <select id="speed" aria-label="Playback speed">
+      <option value="5">5×</option><option value="15" selected>15×</option><option value="30">30×</option>
+    </select>
+  </div>
+</section>
+<script type="application/json" id="replay-data">__REPLAY_DATA__</script>
+<script>
+  "use strict";
+  const byId = (id) => document.getElementById(id);
+  const data = JSON.parse(byId("replay-data").textContent);
+  const map = byId("map").getContext("2d");
+  const chart = byId("queue").getContext("2d");
+  const slider = byId("time");
+  const play = byId("play");
+  const speed = byId("speed");
+  const lastTime = data.frames.at(-1)[0];
+  const name = (word) => word[0].toUpperCase() + word.slice(1);
+  const formatTime = (seconds) => {
+    const time = Math.floor(seconds);
+    return String(Math.floor(time / 60)).padStart(2, "0") + ":" + String(time % 60).padStart(2, "0");
+  };
+  slider.max = String(lastTime);
+  byId("queue-title").textContent = name(data.approach) + " approach";
+  byId("forecast-key").hidden = !data.forecasts.length;
+  const colors = {G: "#72e1a7", y: "#ffd468", r: "#ff7180"};
+
+  function point(x, y) {
+    const scale = 1.75;
+    return [360 + (x - data.center[0]) * scale, 220 - (y - data.center[1]) * scale];
+  }
+
+  function path(context, points, color, width) {
+    context.beginPath();
+    points.forEach(([x, y], index) => index ? context.lineTo(x, y) : context.moveTo(x, y));
+    context.strokeStyle = color;
+    context.lineWidth = width;
+    context.stroke();
+  }
+
+  function drawMap(frame, next, fraction, time) {
+    map.clearRect(0, 0, 720, 440);
+    map.fillStyle = "#ecf1f6";
+    map.fillRect(0, 0, 720, 440);
+    const lanePaths = Object.values(data.lanes).map((lane) => lane.map(([x, y]) => point(x, y)));
+    for (const lane of lanePaths) path(map, lane, "#c4d1df", 29);
+    map.fillStyle = "#c4d1df";
+    map.fillRect(337, 197, 46, 46);
+    for (const lane of lanePaths) path(map, lane, "#34465c", 23);
+    map.fillStyle = "#34465c";
+    map.fillRect(338, 198, 44, 44);
+    map.setLineDash([7, 7]);
+    for (const [start, end] of [[[360, 0], [360, 190]], [[360, 250], [360, 440]],
+                               [[0, 220], [330, 220]], [[390, 220], [720, 220]]]) {
+      path(map, [start, end], "#8292a7", 1.2);
+    }
+    map.setLineDash([]);
+
+    const cycle = data.phases[Math.min(Math.floor(time / 60), data.phases.length - 1)];
+    let elapsed = time % 60;
+    for (const [duration, state] of cycle) {
+      if (elapsed >= duration) { elapsed -= duration; continue; }
+      const offsets = { north: [-24, -5], south: [24, 5], east: [5, -24], west: [-5, 24] };
+      const labels = { north: [390, 36], south: [390, 405], east: [650, 192], west: [44, 192] };
+      for (const side of data.approaches) {
+        const [x, y] = point(...data.lanes[side + "_in"].at(-1));
+        const [dx, dy] = offsets[side];
+        const [lx, ly] = labels[side];
+        map.beginPath();
+        map.arc(x + dx, y + dy, 7, 0, 2 * Math.PI);
+        map.fillStyle = colors[state[data.links[side]]];
+        map.strokeStyle = "#223247";
+        map.lineWidth = 2;
+        map.fill();
+        map.stroke();
+        map.font = side === data.approach ? "bold 16px system-ui" : "14px system-ui";
+        map.fillStyle = side === data.approach ? "#5d40bb" : "#465a73";
+        map.fillText(name(side), lx, ly);
+      }
+      break;
+    }
+
+    const upcoming = new Map();
+    for (let index = 0; index < next.length; index += 5) upcoming.set(next[index], index);
+    for (let index = 0; index < frame.length; index += 5) {
+      const [id, x, y, angle, stopped] = frame.slice(index, index + 5);
+      let px = x, py = y;
+      const match = upcoming.get(id);
+      if (match !== undefined) {
+        px += (next[match + 1] - x) * fraction;
+        py += (next[match + 2] - y) * fraction;
+      }
+      const [cx, cy] = point(px, py);
+      map.save();
+      map.translate(cx, cy);
+      map.rotate(angle * Math.PI / 180);
+      map.fillStyle = stopped ? "#f9ae48" : "#3fb2a3";
+      map.strokeStyle = "#1d3348";
+      map.lineWidth = 1;
+      map.fillRect(-3, 0, 6, 10);
+      map.strokeRect(-3, 0, 6, 10);
+      map.restore();
+    }
+  }
+
+  function drawChart(time) {
+    const outline = { left: 33, top: 19, right: 337, bottom: 134 };
+    const maximum = Math.max(2, Math.ceil(Math.max(...data.queues, ...data.forecasts.map((row) => row[1]))));
+    const duration = data.queues.length * 60;
+    const toX = (seconds) => outline.left + (outline.right - outline.left) * seconds / duration;
+    const toY = (value) => outline.bottom - (outline.bottom - outline.top) * value / maximum;
+    chart.clearRect(0, 0, 350, 172);
+    chart.fillStyle = "#52627a";
+    chart.font = "12px system-ui";
+    for (const value of [0, maximum / 2, maximum]) {
+      const y = toY(value);
+      path(chart, [[outline.left, y], [outline.right, y]], "#dce3ed", 1);
+      chart.fillText(String(value), 4, y + 4);
+    }
+    chart.fillText("0 min", outline.left, 158);
+    chart.fillText(data.queues.length + " min", outline.right - 39, 158);
+    const samples = data.queues.map((value, index) => [toX((index + 1) * 60), toY(value)]);
+    path(chart, samples, "#5d40bb", 2.25);
+    if (data.forecasts.length) {
+      chart.setLineDash([5, 4]);
+      path(chart, data.forecasts.map(([minute, value]) => [toX(minute * 60), toY(value)]), "#008676", 2);
+      chart.setLineDash([]);
+    }
+    const x = toX(Math.min(time, duration));
+    path(chart, [[x, outline.top], [x, outline.bottom]], "#44556c", 1.3);
+  }
+
+  let time = 0;
+  let running = false;
+  let previous = null;
+  let animation = null;
+  function render() {
+    const index = Math.min(Math.floor(time / 2), data.frames.length - 1);
+    const [frameTime, frame] = data.frames[index];
+    const [nextTime, next] = data.frames[Math.min(index + 1, data.frames.length - 1)];
+    const fraction = nextTime > frameTime ? (time - frameTime) / (nextTime - frameTime) : 0;
+    drawMap(frame, next, fraction, time);
+    drawChart(time);
+    slider.value = String(Math.floor(time));
+    slider.setAttribute("aria-valuetext", formatTime(time));
+    byId("clock").textContent = formatTime(time) + " / " + formatTime(lastTime);
+    const completed = Math.floor(time / 60);
+    const status = byId("queue-status");
+    if (completed > data.queues.length) status.textContent = "Traffic is clearing after the demand period.";
+    else if (completed > 0) {
+      status.textContent = data.queues[completed - 1].toFixed(1) + " stopped vehicles on average in minute " + completed;
+    } else status.textContent = "Queue averages appear after the first minute.";
+  }
+
+  function tick(now) {
+    if (!running) return;
+    if (previous !== null) time = Math.min(lastTime, time + (now - previous) * Number(speed.value) / 1000);
+    previous = now;
+    render();
+    if (time < lastTime) animation = requestAnimationFrame(tick);
+    else { running = false; play.textContent = "Play"; }
+  }
+  slider.addEventListener("input", () => { time = Number(slider.value); render(); });
+  play.addEventListener("click", () => {
+    running = !running;
+    play.textContent = running ? "Pause" : "Play";
+    if (running) {
+      if (time >= lastTime) time = 0;
+      previous = null;
+      animation = requestAnimationFrame(tick);
+    } else cancelAnimationFrame(animation);
+  });
+  render();
+</script>
+</body>
+</html>
