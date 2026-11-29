@@ -1,5 +1,6 @@
 """Explore held-out traffic forecasts and signal policy comparisons."""
 
+from math import ceil
 from pathlib import Path
 import subprocess
 
@@ -22,6 +23,17 @@ POLICY_NAMES = {
     "forecast": "Forecast",
 }
 POLICY_COLORS = ["#65738b", "#008676", "#6d4bd2"]
+FORECAST_SERIES = {
+    "actual_queue": {"label": "Recorded queue", "color": "#1a2942"},
+    "model_queue": {"label": "Histogram boosting forecast", "color": "#6d4bd2"},
+    "baseline_queue": {"label": "Queue stays the same", "color": "#a97728"},
+}
+CONTROLLER_NAMES = {
+    "fixed": "Fixed timing",
+    "current_queue": "Current queue",
+    "hist_gradient_boosting": "Histogram boosting",
+    "random_forest": "Random forest",
+}
 
 
 def read_results():
@@ -36,24 +48,54 @@ def replay_frames(scenario, seed, cycles, input_versions):
     return capture_replay(scenario, seed, cycles)
 
 
-def show_replay(traces, forecasts, scenario, seed, approach, policy):
+def forecast_rows(forecasts, seed, approach):
+    selected = forecasts.loc[(forecasts["seed"] == seed) & (forecasts["approach"] == approach)]
+    return selected[["target_minute", *FORECAST_SERIES]].sort_values("target_minute")
+
+
+def forecast_queue_limit(rows):
+    return max(2, ceil(rows[list(FORECAST_SERIES)].max().max()))
+
+
+def replay_queue_comparison(traces, seed, approach):
+    recorded = traces.loc[(traces["seed"] == seed) & (traces["approach"] == approach)]
+    queues = recorded.pivot(index="minute", columns="policy", values="queue")
+    timing_lines = {
+        "fixed": ("Fixed timing queue", "#1a2942"),
+        "forecast": ("Forecast-based timing queue", "#008676"),
+    }
+    queues = queues.reindex(columns=list(timing_lines)).sort_index()
+    if queues.empty or queues.isna().any().any():
+        return None
+
+    return {
+        "minutes": queues.index.tolist(),
+        "maximum": max(2, ceil(queues.max().max())),
+        "series": [
+            {"label": label, "color": color, "values": queues[key].tolist()}
+            for key, (label, color) in timing_lines.items()
+        ],
+    }
+
+
+def show_replay(traces, scenario, seed, approach, policy):
     try:
         versions = tuple(path.stat().st_mtime_ns for path in (NETWORK, route_file(scenario, seed)))
         selected = traces.loc[(traces["seed"] == seed) & (traces["policy"] == policy)]
         timings = selected.pivot(index="minute", columns="approach", values="green_seconds")
         cycles = tuple((int(north), int(east)) for north, east in zip(timings["north"], timings["east"]))
         queues = selected.loc[selected["approach"] == approach].sort_values("minute")["queue"].tolist()
-        model = forecasts.loc[(forecasts["seed"] == seed) & (forecasts["approach"] == approach)]
-        forecast_line = (
-            model[["target_minute", "model_queue"]].sort_values("target_minute").values.tolist()
-            if policy == "fixed" else []
-        )
+        comparison = None if policy == "current_queue" else replay_queue_comparison(traces, seed, approach)
         with st.spinner("Loading vehicle positions from SUMO…"):
             frames = replay_frames(scenario, seed, cycles, versions)
         st.iframe(
-            player_html(frames, cycles, approach, queues, forecast_line),
+            player_html(frames, cycles, approach, queues, comparison),
             alt="SUMO vehicle playback and synchronized queue chart",
         )
+        if comparison is not None:
+            st.caption("Both lines show recorded SUMO queues for the same vehicle schedule.")
+        elif policy != "current_queue":
+            st.info("The saved runs for this selection lack matching records for the timing comparison.")
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         st.error("Could not prepare the SUMO playback. Check the generated experiment files and SUMO install.")
         with st.expander("Error details"):
@@ -70,10 +112,13 @@ def show_replay(traces, forecasts, scenario, seed, approach, policy):
             st.error(f"Could not open SUMO GUI. {error}")
 
 
-def line_chart(data, minute_column, value_column, label_column, labels, colors, y_title):
+def line_chart(data, minute_column, value_column, label_column, labels, colors, y_title,
+               x_domain=None, y_domain=None):
+    x_scale = alt.Scale(zero=False) if x_domain is None else alt.Scale(domain=x_domain, nice=False)
+    y_scale = alt.Scale(zero=True) if y_domain is None else alt.Scale(domain=y_domain, nice=False)
     return alt.Chart(data).mark_line(strokeWidth=2.4).encode(
-        x=alt.X(f"{minute_column}:Q", title="Simulation minute", scale=alt.Scale(zero=False)),
-        y=alt.Y(f"{value_column}:Q", title=y_title, scale=alt.Scale(zero=True)),
+        x=alt.X(f"{minute_column}:Q", title="Simulation minute", scale=x_scale),
+        y=alt.Y(f"{value_column}:Q", title=y_title, scale=y_scale),
         color=alt.Color(
             f"{label_column}:N", title=None,
             scale=alt.Scale(domain=labels, range=colors),
@@ -90,17 +135,13 @@ def line_chart(data, minute_column, value_column, label_column, labels, colors, 
 def show_forecast(forecasts, seed, approach):
     mean_error = forecasts[["model_error", "baseline_error"]].mean()
     model, baseline, difference = st.columns(3)
-    model.metric("Model error", f"{mean_error['model_error']:.2f} vehicles")
+    model.metric("Histogram boosting error", f"{mean_error['model_error']:.2f} vehicles")
     baseline.metric("Baseline error", f"{mean_error['baseline_error']:.2f} vehicles")
     difference.metric("Difference in error",
                       f"{mean_error['model_error'] - mean_error['baseline_error']:+.2f} vehicles")
     st.caption("Mean absolute error across all approaches and held-out runs with fixed timing.")
-    selected = forecasts[(forecasts["seed"] == seed) & (forecasts["approach"] == approach)]
-    series = {
-        "actual_queue": "Actual",
-        "model_queue": "Five-minute forecast",
-        "baseline_queue": "Queue stays the same",
-    }
+    selected = forecast_rows(forecasts, seed, approach)
+    series = {column: style["label"] for column, style in FORECAST_SERIES.items()}
     chart_data = selected.melt(
         id_vars="target_minute", value_vars=list(series), var_name="series", value_name="vehicles",
     )
@@ -108,8 +149,42 @@ def show_forecast(forecasts, seed, approach):
     st.subheader(f"{approach.title()} approach")
     st.altair_chart(line_chart(
         chart_data, "target_minute", "vehicles", "series",
-        list(series.values()), ["#1a2942", "#6d4bd2", "#a97728"], "Mean stopped vehicles",
+        list(series.values()), [style["color"] for style in FORECAST_SERIES.values()], "Mean stopped vehicles",
+        x_domain=[int(selected["target_minute"].iloc[0]), int(selected["target_minute"].iloc[-1])],
+        y_domain=[0, forecast_queue_limit(selected)],
     ), width="stretch")
+    st.caption("The forecast lines predict queues under fixed timing, regardless of the replay policy selected.")
+
+
+def show_model_comparison(scenario):
+    comparison_file = OUTPUT / "model_comparison.csv"
+    if not comparison_file.is_file():
+        return
+
+    st.subheader("Forecast model comparison")
+    scope = st.selectbox(
+        "Comparison scope", ["overall", scenario],
+        format_func=lambda value: "All traffic scenarios" if value == "overall" else SCENARIO_NAMES[value],
+    )
+    comparison = pd.read_csv(comparison_file)
+    scoped = comparison.loc[comparison["scenario"] == scope]
+    scores = scoped.pivot(index="model", columns="split", values=["mae", "rmse"])
+    table = pd.DataFrame({
+        "Validation MAE": scores[("mae", "validation")],
+        "Test MAE": scores[("mae", "test")],
+        "Test RMSE": scores[("rmse", "test")],
+    }).sort_values("Test MAE").rename_axis("Model").reset_index()
+    st.dataframe(
+        table, width="stretch", hide_index=True,
+        column_config={
+            name: st.column_config.NumberColumn(name, format="%.3f")
+            for name in table.columns[1:]
+        },
+    )
+    st.caption(
+        "Errors are measured in vehicles. Lower is better. RMSE gives more weight to large misses. "
+        "The original signal policy experiment uses histogram gradient boosting."
+    )
 
 
 def show_policies(metrics, traces, seed, approach):
@@ -158,6 +233,46 @@ def show_policies(metrics, traces, seed, approach):
     )
 
 
+def show_controller_comparison(scenario, approach):
+    summary = pd.read_csv(OUTPUT / "controller_comparison.csv")
+    metrics = pd.read_csv(OUTPUT / "controller_metrics.csv")
+    traces = pd.read_csv(OUTPUT / "controller_traces.csv")
+    scoped = summary.loc[summary["scenario"] == scenario].set_index("policy")
+    road = metrics.loc[(metrics["scenario"] == scenario) & (metrics["approach"] == approach)]
+    by_road = road.groupby("policy").agg(
+        total_delay_seconds=("total_delay_seconds", "sum"),
+        vehicles=("completed_vehicles", "sum"),
+        peak_queue=("peak_queue", "max"),
+    )
+    scores = pd.DataFrame({
+        "Controller": list(CONTROLLER_NAMES.values()),
+        "overall_wait": scoped.reindex(CONTROLLER_NAMES)["average_wait_seconds"].to_list(),
+        "road_wait": (by_road["total_delay_seconds"] / by_road["vehicles"]).reindex(CONTROLLER_NAMES).to_list(),
+        "road_peak": by_road["peak_queue"].reindex(CONTROLLER_NAMES).to_list(),
+    })
+    road_name = approach.title()
+    st.subheader("Forecast models as traffic-light controllers")
+    st.caption("Four controllers replay the same six new vehicle schedules for the selected traffic scenario.")
+    st.dataframe(
+        scores, hide_index=True, width="stretch",
+        column_config={
+            "overall_wait": st.column_config.NumberColumn("Overall mean wait (s)", format="%.2f"),
+            "road_wait": st.column_config.NumberColumn(f"{road_name} mean wait (s)", format="%.2f"),
+            "road_peak": f"{road_name} peak queue (vehicles)",
+        },
+    )
+
+    traces = traces.loc[(traces["scenario"] == scenario) & (traces["approach"] == approach)]
+    seed = st.selectbox("Controller comparison seed", sorted(traces["seed"].unique()))
+    selected = traces.loc[traces["seed"] == seed].copy()
+    selected["policy"] = selected["policy"].map(CONTROLLER_NAMES)
+    st.subheader(f"{approach.title()} approach")
+    st.altair_chart(line_chart(
+        selected, "minute", "queue", "policy", list(CONTROLLER_NAMES.values()),
+        [*POLICY_COLORS, "#bc552c"], "Mean stopped vehicles",
+    ), width="stretch")
+
+
 st.set_page_config(page_title="Traffic Congestion Predictor and Simulator", layout="wide")
 st.title("Traffic Congestion Predictor and Simulator")
 st.caption("Five-minute queue forecasts and signal timing experiments for one simulated intersection.")
@@ -180,8 +295,12 @@ policy = filters[3].selectbox("Replay policy", list(POLICY_NAMES), index=2, form
 scenario_traces = traces[traces["scenario"] == scenario]
 replay_tab, forecast_tab, policy_tab = st.tabs(["Intersection replay", "Queue forecast", "Signal timing"])
 with replay_tab:
-    show_replay(scenario_traces, forecasts, scenario, seed, approach, policy)
+    show_replay(scenario_traces, scenario, seed, approach, policy)
 with forecast_tab:
     show_forecast(forecasts, seed, approach)
+    show_model_comparison(scenario)
 with policy_tab:
     show_policies(metrics[metrics["scenario"] == scenario], scenario_traces, seed, approach)
+    controller_files = ("controller_comparison.csv", "controller_metrics.csv", "controller_traces.csv")
+    if all((OUTPUT / name).is_file() for name in controller_files):
+        show_controller_comparison(scenario, approach)

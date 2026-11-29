@@ -4,7 +4,12 @@ import argparse
 
 import joblib
 import pandas as pd
-from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
+from sklearn.linear_model import Ridge
+from sklearn.metrics import mean_absolute_error, root_mean_squared_error
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.tree import DecisionTreeRegressor
 
 from traffic_sim import (
     APPROACHES, HISTORY, HORIZON, OPPOSITE, POLICIES, ROOT, SCENARIOS,
@@ -14,7 +19,11 @@ from traffic_sim import (
 OUTPUT = ROOT / "outputs"
 NETWORK = OUTPUT / "junction.net.xml"
 MODEL = OUTPUT / "queue_model.joblib"
+FOREST_MODEL = OUTPUT / "models" / "random_forest.joblib"
+BASELINE_NAME = "Queue stays the same"
+CONTROLLER_MODEL_NAME = "Histogram gradient boosting"
 SEEDS = {"train": range(10, 18), "validation": range(18, 20), "test": range(20, 23)}
+CONTROLLER_SEEDS = range(30, 36)
 FEATURES = [
     f"{measurement}_lag_{lag}"
     for lag in range(HISTORY)
@@ -77,6 +86,65 @@ def trace_rows(observations, metadata):
             }
 
 
+def fit_forecasters(samples):
+    models = {
+        "hist_gradient_boosting": (
+            CONTROLLER_MODEL_NAME,
+            HistGradientBoostingRegressor(
+                max_iter=150, max_leaf_nodes=15, learning_rate=0.08,
+                random_state=42, early_stopping=False,
+            ),
+        ),
+        "ridge": ("Ridge regression", make_pipeline(StandardScaler(), Ridge(alpha=1.0))),
+        "decision_tree": (
+            "Decision tree", DecisionTreeRegressor(max_depth=5, min_samples_leaf=20, random_state=42),
+        ),
+        "random_forest": (
+            "Random forest",
+            RandomForestRegressor(n_estimators=200, min_samples_leaf=5, random_state=42, n_jobs=2),
+        ),
+    }
+    train = samples.loc[samples["split"] == "train"]
+    for _, model in models.values():
+        model.fit(train[FEATURES], train["actual_queue"])
+    return models
+
+
+def report_forecasters(samples, models):
+    columns = [
+        "run_id", "scenario", "seed", "split", "approach", "forecast_minute",
+        "target_minute", "actual_queue",
+    ]
+    held_out = samples.loc[samples["split"].isin(["validation", "test"])]
+    predictions = held_out[columns].copy()
+    predictions["persistence"] = held_out["queue_lag_0"]
+    labels = {"persistence": BASELINE_NAME}
+    model_dir = OUTPUT / "models"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    for key, (name, model) in models.items():
+        labels[key] = name
+        predictions[key] = model.predict(held_out[FEATURES]).clip(min=0)
+        if key != "hist_gradient_boosting":
+            joblib.dump(model, model_dir / f"{key}.joblib")
+
+    results = []
+    for split, split_rows in predictions.groupby("split"):
+        groups = [("overall", split_rows), *split_rows.groupby("scenario")]
+        for scenario, rows in groups:
+            for key, name in labels.items():
+                results.append({
+                    "split": split, "scenario": scenario, "model": name, "examples": len(rows),
+                    "mae": mean_absolute_error(rows["actual_queue"], rows[key]),
+                    "rmse": root_mean_squared_error(rows["actual_queue"], rows[key]),
+                })
+    results = pd.DataFrame(results).sort_values(["split", "scenario", "mae"])
+    predictions.to_csv(OUTPUT / "model_predictions.csv", index=False)
+    results.to_csv(OUTPUT / "model_comparison.csv", index=False)
+    overall = results.loc[results["scenario"] == "overall", ["split", "model", "mae", "rmse"]]
+    print("\nFive-minute forecast errors, in vehicles (lower is better)", flush=True)
+    print(overall.to_string(index=False, float_format=lambda value: f"{value:.3f}"), flush=True)
+
+
 def run_experiment():
     build_network(NETWORK)
     dataset, metrics, traces = [], [], []
@@ -95,12 +163,9 @@ def run_experiment():
                     traces.extend(trace_rows(observations, fixed))
 
     samples = pd.DataFrame(dataset)
-    train = samples[samples["split"] == "train"]
-    model = HistGradientBoostingRegressor(
-        max_iter=150, max_leaf_nodes=15, learning_rate=0.08, random_state=42,
-        early_stopping=False,
-    )
-    model.fit(train[FEATURES], train["actual_queue"])
+    models = fit_forecasters(samples)
+    report_forecasters(samples, models)
+    _, model = models["hist_gradient_boosting"]
     joblib.dump(model, MODEL)
     samples.to_csv(OUTPUT / "training_data.csv", index=False)
 
@@ -132,18 +197,64 @@ def run_experiment():
     print(f"Results saved to {OUTPUT}")
 
 
-def replay(scenario, seed, policy):
-    if policy == "forecast" and not MODEL.is_file():
-        raise SystemExit("Run 'python pipeline.py run' to train the forecaster first.")
+def load_forecaster(path):
+    if not path.is_file():
+        command = "compare" if path == FOREST_MODEL else "run"
+        raise SystemExit(f"Run 'python pipeline.py {command}' to train the forecaster first.")
+    return make_predictor(joblib.load(path))
+
+
+def compare_controllers():
+    controllers = (
+        ("fixed", "fixed", None),
+        ("current_queue", "current_queue", None),
+        ("hist_gradient_boosting", "forecast", load_forecaster(MODEL)),
+        ("random_forest", "forecast", load_forecaster(FOREST_MODEL)),
+    )
+    if not NETWORK.is_file():
+        build_network(NETWORK)
+    metrics, traces = [], []
+    for scenario in SCENARIOS:
+        for seed in CONTROLLER_SEEDS:
+            print(f"Comparing controllers on {scenario}, seed {seed}", flush=True)
+            schedule = schedule_file(scenario, seed)
+            write_schedule(schedule, scenario, seed)
+            for name, policy, predict in controllers:
+                meta = {"run_id": f"{scenario}_{seed}", "scenario": scenario, "seed": seed,
+                        "policy": name}
+                observations, trips = run_simulation(NETWORK, schedule, seed, policy, predict)
+                metrics.extend({**meta, **trip} for trip in trips)
+                traces.extend(trace_rows(observations, meta))
+
+    run_metrics = pd.DataFrame(metrics)
+    run_metrics["total_delay_seconds"] = (
+        run_metrics["total_wait_seconds"] + run_metrics["total_departure_delay_seconds"]
+    )
+    run_metrics.to_csv(OUTPUT / "controller_metrics.csv", index=False)
+    pd.DataFrame(traces).to_csv(OUTPUT / "controller_traces.csv", index=False)
+    summary = run_metrics.groupby(["scenario", "policy"], as_index=False).agg(
+        vehicles=("completed_vehicles", "sum"),
+        total_delay_seconds=("total_delay_seconds", "sum"),
+        peak_queue=("peak_queue", "max"),
+    )
+    summary["average_wait_seconds"] = summary["total_delay_seconds"] / summary["vehicles"]
+    summary.to_csv(OUTPUT / "controller_comparison.csv", index=False)
+    print("\nAverage waiting time per vehicle (seconds)", flush=True)
+    print(summary.pivot(index="scenario", columns="policy", values="average_wait_seconds").round(3))
+
+
+def replay(scenario, seed, policy, model="hist_gradient_boosting"):
+    model_path = FOREST_MODEL if model == "random_forest" else MODEL
+    predict = load_forecaster(model_path) if policy == "forecast" else None
     if not NETWORK.is_file():
         build_network(NETWORK)
     schedule = schedule_file(scenario, seed)
     if not schedule.is_file():
         write_schedule(schedule, scenario, seed)
-    predict = make_predictor(joblib.load(MODEL)) if policy == "forecast" else None
     print("Preparing the SUMO replay...", flush=True)
     observations, trips = run_simulation(NETWORK, schedule, seed, policy, predict)
-    config = OUTPUT / "replays" / f"{scenario}_{seed}_{policy}.sumocfg"
+    replay_name = "forecast_random_forest" if policy == "forecast" and model == "random_forest" else policy
+    config = OUTPUT / "replays" / f"{scenario}_{seed}_{replay_name}.sumocfg"
     write_replay(NETWORK, schedule, seed, observations, config)
     results = pd.DataFrame(trips)
     print(results.to_string(index=False))
@@ -154,14 +265,26 @@ def replay(scenario, seed, policy):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("run", help="Train the model and benchmark all policies.")
+    commands.add_parser("run", help="Train and compare the models, then benchmark all policies.")
+    commands.add_parser("compare", help="Compare forecasters using the saved training data.")
+    commands.add_parser("compare-controllers", help="Compare both forecast models as signal controllers.")
     playback = commands.add_parser("replay", help="Animate a simulation in SUMO GUI.")
     playback.add_argument("--scenario", choices=SCENARIOS, default="directional_rush")
     playback.add_argument("--seed", type=int, default=20)
     playback.add_argument("--policy", choices=POLICIES, default="forecast")
+    playback.add_argument("--model", choices=("hist_gradient_boosting", "random_forest"),
+                          default="hist_gradient_boosting", help="Model used by the forecast policy.")
     args = parser.parse_args()
     if args.command == "replay":
-        replay(args.scenario, args.seed, args.policy)
+        replay(args.scenario, args.seed, args.policy, args.model)
+    elif args.command == "compare-controllers":
+        compare_controllers()
+    elif args.command == "compare":
+        dataset = OUTPUT / "training_data.csv"
+        if not dataset.is_file():
+            raise SystemExit("Run 'python pipeline.py run' to generate the training data first.")
+        samples = pd.read_csv(dataset)
+        report_forecasters(samples, fit_forecasters(samples))
     else:
         run_experiment()
 

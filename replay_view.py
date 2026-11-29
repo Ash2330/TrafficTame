@@ -86,10 +86,10 @@ def capture_replay(scenario, seed, cycles):
     return frames
 
 
-def player_html(frames, cycles, approach, queues, forecasts):
+def player_html(frames, cycles, approach, queues, comparison):
     data = {
         **replay_geometry(cycles), "frames": frames, "approach": approach,
-        "approaches": APPROACHES, "queues": queues, "forecasts": forecasts,
+        "approaches": APPROACHES, "queues": queues, "comparison": comparison,
     }
     payload = json.dumps(data, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c")
     return TEMPLATE.read_text(encoding="utf-8").replace("__REPLAY_DATA__", payload, 1)

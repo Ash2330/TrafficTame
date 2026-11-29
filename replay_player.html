@@ -48,8 +48,7 @@
       <div class="legend" aria-label="Vehicle and chart colors">
         <span><i style="background:#3fb2a3"></i>Moving</span>
         <span><i style="background:#f9ae48"></i>Stopped</span>
-        <span><i style="background:#5d40bb"></i>Recorded queue</span>
-        <span id="forecast-key" hidden><i style="background:#008676"></i>Forecast</span>
+        <span id="recorded-key"><i style="background:#1a2942"></i><span>Recorded queue</span></span>
       </div>
     </div>
   </div>
@@ -80,7 +79,17 @@
   };
   slider.max = String(lastTime);
   byId("queue-title").textContent = name(data.approach) + " approach";
-  byId("forecast-key").hidden = !data.forecasts.length;
+  if (data.comparison) {
+    const recordedKey = byId("recorded-key");
+    recordedKey.lastElementChild.textContent = data.comparison.series[0].label;
+    for (const {label, color} of data.comparison.series.slice(1)) {
+      const key = document.createElement("span");
+      const swatch = document.createElement("i");
+      swatch.style.backgroundColor = color;
+      key.append(swatch, label);
+      recordedKey.parentElement.append(key);
+    }
+  }
   const colors = {G: "#72e1a7", y: "#ffd468", r: "#ff7180"};
 
   function point(x, y) {
@@ -163,9 +172,11 @@
 
   function drawChart(time) {
     const outline = { left: 33, top: 19, right: 337, bottom: 134 };
-    const maximum = Math.max(2, Math.ceil(Math.max(...data.queues, ...data.forecasts.map((row) => row[1]))));
-    const duration = data.queues.length * 60;
-    const toX = (seconds) => outline.left + (outline.right - outline.left) * seconds / duration;
+    const comparison = data.comparison;
+    const maximum = comparison?.maximum ?? Math.max(2, Math.ceil(Math.max(...data.queues)));
+    const start = comparison?.minutes[0] ?? 1;
+    const end = comparison?.minutes.at(-1) ?? data.queues.length;
+    const toX = (minute) => outline.left + (outline.right - outline.left) * (minute - start) / Math.max(1, end - start);
     const toY = (value) => outline.bottom - (outline.bottom - outline.top) * value / maximum;
     chart.clearRect(0, 0, 350, 172);
     chart.fillStyle = "#52627a";
@@ -175,17 +186,21 @@
       path(chart, [[outline.left, y], [outline.right, y]], "#dce3ed", 1);
       chart.fillText(String(value), 4, y + 4);
     }
-    chart.fillText("0 min", outline.left, 158);
-    chart.fillText(data.queues.length + " min", outline.right - 39, 158);
-    const samples = data.queues.map((value, index) => [toX((index + 1) * 60), toY(value)]);
-    path(chart, samples, "#5d40bb", 2.25);
-    if (data.forecasts.length) {
-      chart.setLineDash([5, 4]);
-      path(chart, data.forecasts.map(([minute, value]) => [toX(minute * 60), toY(value)]), "#008676", 2);
-      chart.setLineDash([]);
+    chart.fillText(start + " min", outline.left, 158);
+    chart.fillText(end + " min", outline.right - 39, 158);
+    if (comparison) {
+      for (const {values, color} of comparison.series) {
+        path(chart, values.map((value, index) => [toX(comparison.minutes[index]), toY(value)]),
+          color, 2.2);
+      }
+    } else {
+      path(chart, data.queues.map((value, index) => [toX(index + 1), toY(value)]), "#1a2942", 2.25);
     }
-    const x = toX(Math.min(time, duration));
-    path(chart, [[x, outline.top], [x, outline.bottom]], "#44556c", 1.3);
+    const minute = time / 60;
+    if (minute >= start && minute <= end) {
+      const x = toX(minute);
+      path(chart, [[x, outline.top], [x, outline.bottom]], "#44556c", 1.3);
+    }
   }
 
   let time = 0;
@@ -206,7 +221,8 @@
     const status = byId("queue-status");
     if (completed > data.queues.length) status.textContent = "Traffic is clearing after the demand period.";
     else if (completed > 0) {
-      status.textContent = data.queues[completed - 1].toFixed(1) + " stopped vehicles on average in minute " + completed;
+      status.textContent = "Selected replay: " + data.queues[completed - 1].toFixed(1) +
+        " stopped vehicles on average in minute " + completed;
     } else status.textContent = "Queue averages appear after the first minute.";
   }
 
